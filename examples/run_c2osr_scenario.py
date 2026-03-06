@@ -643,7 +643,7 @@ def create_planner_config(args) -> C2OSRPlannerConfig:
             lattice=LatticePlannerConfig(
                 lateral_offsets=[-2.0, 0.0, 2.0],
                 speed_variations=[3.0, 5.0],
-                num_trajectories=6,
+                extra_low_speed=None,  # 快速测试不需要额外低速
                 dt=dt,
             ),
             q_value=build_q_value_config(n_samples=gc.sampling.q_value_samples),
@@ -659,7 +659,7 @@ def create_planner_config(args) -> C2OSRPlannerConfig:
             lattice=LatticePlannerConfig(
                 lateral_offsets=[-4.0, -2.0, 0.0, 2.0, 4.0],
                 speed_variations=[2.0, 3.0, 5.0, 7.0],
-                num_trajectories=20,
+                extra_low_speed=0.2,
                 dt=dt,
             ),
             q_value=build_q_value_config(n_samples=gc.sampling.q_value_samples),
@@ -752,8 +752,10 @@ def main():
     print(f"  Grid size: {args.grid_size}m")
     print(f"  Seed: {args.seed}")
 
-    # 2. 创建输出目录
-    output_dir = Path(args.output_dir)
+    # 2. 创建输出目录（带时间戳，与PPO等算法一致）
+    timestamp = time.strftime("%Y%m%d_%H%M%S")
+    run_name = f"scenario_{timestamp}"
+    output_dir = Path(args.output_dir) / run_name
     output_dir.mkdir(parents=True, exist_ok=True)
     print(f"  Output: {output_dir}")
 

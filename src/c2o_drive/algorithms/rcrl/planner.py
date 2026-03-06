@@ -15,8 +15,8 @@ from c2o_drive.core.planner import Transition, UpdateMetrics
 from c2o_drive.algorithms.base import EpisodicAlgorithmPlanner
 from c2o_drive.algorithms.rcrl.config import RCRLPlannerConfig
 from c2o_drive.algorithms.rcrl.state_encoder import StateEncoder
-from c2o_drive.algorithms.rcrl.reachability import ReachabilityModule
-from c2o_drive.algorithms.rcrl.constraints import ConstraintEnforcer
+from c2o_drive.algorithms.rcrl.reachability_geometric import GeometricReachabilityModule
+from c2o_drive.algorithms.rcrl.constraints import GeometricConstraintEnforcer
 from c2o_drive.algorithms.rcrl.network import DuelingDQN, StandardDQN
 from c2o_drive.algorithms.rcrl.replay_buffer import ReplayBuffer, RCRLTransition
 
@@ -46,8 +46,8 @@ class RCRLPlanner(EpisodicAlgorithmPlanner[WorldState, EgoControl]):
 
         # Initialize components
         self.state_encoder = StateEncoder(config.state_encoder)
-        self.reachability_module = ReachabilityModule(config.reachability)
-        self.constraint_enforcer = ConstraintEnforcer(config.constraint)
+        self.reachability_module = GeometricReachabilityModule(config.reachability)
+        self.constraint_enforcer = GeometricConstraintEnforcer(config.constraint)
 
         # Initialize neural networks
         n_actions = config.get_n_actions()
@@ -78,6 +78,10 @@ class RCRLPlanner(EpisodicAlgorithmPlanner[WorldState, EgoControl]):
         self._current_reference_path: Optional[List[Tuple[float, float]]] = None
         self._last_action_idx: int = 0
         self._episode_step_count: int = 0
+
+        # Virtual negative sample tracking (for hard constraint mode)
+        self._last_unsafe_indices: List[int] = []
+        self._last_state_features: Optional[np.ndarray] = None
 
         # Exploration epsilon
         self._epsilon = config.training.epsilon_start
@@ -115,6 +119,7 @@ class RCRLPlanner(EpisodicAlgorithmPlanner[WorldState, EgoControl]):
         Returns:
             Ego control command
         """
+        print("[RCRL] select_action called")
         # Update reference path if provided
         if reference_path is not None:
             self._current_reference_path = reference_path
@@ -126,6 +131,8 @@ class RCRLPlanner(EpisodicAlgorithmPlanner[WorldState, EgoControl]):
             self.lattice_planner = LatticePlanner(
                 lateral_offsets=self.config.lattice.lateral_offsets,
                 speed_variations=self.config.lattice.target_speeds,
+                num_trajectories=self.config.lattice.num_trajectories,
+                extra_low_speed=self.config.lattice.extra_low_speed,
             )
 
         # Step 1: Generate candidate trajectories
@@ -148,11 +155,13 @@ class RCRLPlanner(EpisodicAlgorithmPlanner[WorldState, EgoControl]):
 
         n_trajectories = len(candidate_trajectories)
 
-        # Step 2: Compute reachability sets
+        # Step 2: Compute geometric reachability sets
         ego_reachable_sets = []
         for traj in candidate_trajectories:
+            # Get headings from trajectory if available, otherwise compute from waypoints
+            headings = getattr(traj, 'headings', None)
             ego_reach = self.reachability_module.compute_ego_reachable_set(
-                observation.ego, traj.waypoints
+                observation.ego, traj.waypoints, headings=headings
             )
             ego_reachable_sets.append(ego_reach)
 
@@ -162,6 +171,8 @@ class RCRLPlanner(EpisodicAlgorithmPlanner[WorldState, EgoControl]):
 
         # Step 3: Encode state
         state_features = self.state_encoder.encode(observation, self._current_reference_path)
+        # Save state features for virtual negative sample generation
+        self._last_state_features = state_features
 
         # Step 4: DQN forward pass
         with torch.no_grad():
@@ -191,6 +202,36 @@ class RCRLPlanner(EpisodicAlgorithmPlanner[WorldState, EgoControl]):
             selected_action_idx = self._select_action_soft_constraint(
                 ego_reachable_sets, agent_reachable_sets, q_values, deterministic
             )
+
+        # Debug: print selection stats
+        try:
+            risks = self.constraint_enforcer.compute_risks(
+                ego_reachable_sets, agent_reachable_sets
+            )
+            # Count safe trajectories (risk < 1.0 means no collision)
+            safe_indices = [i for i, r in enumerate(risks) if r < 1.0]
+            safe_count = len(safe_indices)
+            collision_indices = [i for i, r in enumerate(risks) if r >= 1.0]
+
+            selected_risk = risks[selected_action_idx]
+            is_safe_selection = "SAFE" if selected_risk < 1.0 else "UNSAFE"
+
+            # 打印Q值分布
+            q_np = q_values.cpu().numpy()
+            q_min, q_max, q_mean = q_np.min(), q_np.max(), q_np.mean()
+            q_argmax = int(q_np.argmax())
+            q_std = q_np.std()
+
+            print(
+                f"[RCRL] eps={self._epsilon:.3f} selected={selected_action_idx} "
+                f"Q[{selected_action_idx}]={q_np[selected_action_idx]:.2f} "
+                f"Q_argmax={q_argmax}(Q={q_max:.2f}) "
+                f"Q_range=[{q_min:.2f}, {q_max:.2f}] Q_std={q_std:.2f}"
+            )
+            if collision_indices:
+                print(f"       collision trajectories: {collision_indices[:5]}...")
+        except Exception as e:
+            print(f"[RCRL] debug error: {e}")
 
         # Save action for replay buffer
         self._last_action_idx = selected_action_idx
@@ -234,21 +275,37 @@ class RCRLPlanner(EpisodicAlgorithmPlanner[WorldState, EgoControl]):
             ego_reachable_sets, agent_reachable_sets, q_values=None
         )
 
-        # If no safe actions, use emergency brake (last action)
+        # Compute risks to identify unsafe actions (for virtual negative samples)
+        risks = self.constraint_enforcer.compute_risks(
+            ego_reachable_sets, agent_reachable_sets
+        )
+        # Save unsafe indices for virtual negative sample generation
+        self._last_unsafe_indices = [i for i, r in enumerate(risks) if r >= 1.0]
+
+        # If no safe actions, fall back to minimum-risk action
         if len(safe_indices) == 0:
             self._log_stat("emergency_brake_triggered", 1.0)
-            return n_trajectories - 1  # Emergency brake is last action
+            return int(np.argmin(risks))
 
         # Select from safe actions
         safe_q_values = q_values[safe_indices]
 
+        # Debug: print selection details
+        print(f"[SELECT DEBUG] safe_indices={safe_indices}")
+        print(f"[SELECT DEBUG] q_values={q_values.cpu().numpy()}")
+        print(f"[SELECT DEBUG] safe_q_values={safe_q_values.cpu().numpy()}")
+
         if deterministic or np.random.random() >= self._epsilon:
             # Greedy: select best Q-value among safe actions
             best_idx = torch.argmax(safe_q_values).item()
-            return safe_indices[best_idx]
+            selected = safe_indices[best_idx]
+            print(f"[SELECT DEBUG] GREEDY: argmax={best_idx}, selected_traj={selected}, Q={safe_q_values[best_idx].item():.4f}")
+            return selected
         else:
             # Exploration: random safe action
-            return np.random.choice(safe_indices)
+            selected = np.random.choice(safe_indices)
+            print(f"[SELECT DEBUG] RANDOM: selected_traj={selected}")
+            return selected
 
     def _select_action_soft_constraint(
         self, ego_reachable_sets, agent_reachable_sets, q_values, deterministic
@@ -269,13 +326,24 @@ class RCRLPlanner(EpisodicAlgorithmPlanner[WorldState, EgoControl]):
             ego_reachable_sets, agent_reachable_sets, q_values
         )
 
-        # Epsilon-greedy selection
+        # Compute risks to identify safe actions (risk < 1.0 means no collision)
+        risks = self.constraint_enforcer.compute_risks(
+            ego_reachable_sets, agent_reachable_sets
+        )
+        # Safe actions are those with risk < 1.0 (not in collision)
+        safe_indices = [i for i, r in enumerate(risks) if r < 1.0]
+
+        # Epsilon-greedy selection WITH safety constraint
         if deterministic or np.random.random() >= self._epsilon:
-            # Greedy
+            # Greedy: select best constrained Q-value
             return torch.argmax(constrained_q_values).item()
         else:
-            # Random exploration
-            return np.random.randint(len(constrained_q_values))
+            # Exploration: random from SAFE actions only (not purely random!)
+            if safe_indices:
+                return np.random.choice(safe_indices)
+            else:
+                # No safe actions: pick lowest risk
+                return int(np.argmin(risks))
 
     def update(self, transition: Transition[WorldState, EgoControl]) -> UpdateMetrics:
         """Online learning update.
@@ -312,13 +380,43 @@ class RCRLPlanner(EpisodicAlgorithmPlanner[WorldState, EgoControl]):
         )
         self.replay_buffer.push(rcrl_transition)
 
-        # Step 3: Training
-        loss = 0.0
+        # Step 2.5: Add virtual negative samples for unsafe actions (hard constraint mode)
         if (
-            len(self.replay_buffer) >= self.config.training.min_buffer_size
-            and self._step_count % self.config.training.train_freq == 0
+            self.config.constraint.mode == "hard"
+            and self.config.constraint.use_virtual_negatives
+            and self._last_unsafe_indices
+            and self._last_state_features is not None
         ):
+            virtual_reward = self.config.constraint.virtual_negative_reward
+            max_negatives = self.config.constraint.max_virtual_negatives
+
+            # Add virtual negative samples for unsafe actions
+            for unsafe_idx in self._last_unsafe_indices[:max_negatives]:
+                virtual_transition = RCRLTransition(
+                    state=self._last_state_features,
+                    action=unsafe_idx,
+                    reward=virtual_reward,
+                    next_state=self._last_state_features,  # Not important since terminated=True
+                    terminated=True,
+                    truncated=False,
+                )
+                self.replay_buffer.push(virtual_transition)
+
+            # Log virtual negative sample count
+            num_virtual = min(len(self._last_unsafe_indices), max_negatives)
+            self._log_stat("virtual_negatives_added", float(num_virtual))
+            print(f"[RCRL] Added {num_virtual} virtual negative samples (reward={virtual_reward})")
+
+        # Step 3: Training (every train_freq episodes)
+        loss = 0.0
+        buffer_size = len(self.replay_buffer)
+        should_train = (
+            buffer_size >= self.config.training.min_buffer_size
+            and self._step_count % self.config.training.train_freq == 0
+        )
+        if should_train:
             loss = self._train_step()
+            print(f"[RCRL Train] episode={self._step_count} buffer={buffer_size} loss={loss:.4f}")
 
         # Step 4: Update target network
         if self._step_count % self.config.training.target_update_freq == 0:
@@ -345,7 +443,16 @@ class RCRLPlanner(EpisodicAlgorithmPlanner[WorldState, EgoControl]):
         )
 
     def _train_step(self) -> float:
-        """Perform one training step using Double DQN.
+        """Perform one training step.
+
+        For episode-level trajectory selection (contextual bandit setting):
+        - Target = reward directly (no bootstrap from next state)
+        - This is similar to Rainbow DQN's _project_reward_distribution
+
+        This approach is correct because:
+        1. Each episode, we make ONE decision (select trajectory)
+        2. done=True always, so bootstrap term would be 0 anyway
+        3. We're learning: Q(state, traj_idx) ≈ E[episode_reward | state, traj_idx]
 
         Returns:
             Training loss value
@@ -358,23 +465,43 @@ class RCRLPlanner(EpisodicAlgorithmPlanner[WorldState, EgoControl]):
         # Current Q-values
         current_q_values = self.q_network(states).gather(1, actions.unsqueeze(1))
 
-        # Double DQN target
+        # Target: just the reward (no bootstrap for episode-level decisions)
+        # This is the key insight from Rainbow DQN's _project_reward_distribution
         with torch.no_grad():
-            if self.config.training.double_dqn:
-                # Use online network to select actions
-                next_actions = self.q_network(next_states).argmax(dim=1, keepdim=True)
-                # Use target network to evaluate Q-values
-                next_q_values = self.target_network(next_states).gather(1, next_actions)
-            else:
-                # Standard DQN
-                next_q_values = self.target_network(next_states).max(dim=1, keepdim=True)[0]
+            target_q_values = rewards.unsqueeze(1)
 
-            target_q_values = rewards.unsqueeze(1) + (
-                1 - dones.unsqueeze(1)
-            ) * self.config.training.gamma * next_q_values
+        # Compute loss (Huber loss is more stable than MSE)
+        loss = F.smooth_l1_loss(current_q_values, target_q_values)
 
-        # Compute loss
-        loss = F.mse_loss(current_q_values, target_q_values)
+        # Debug: print batch statistics
+        with torch.no_grad():
+            actions_np = actions.cpu().numpy()
+            rewards_np = rewards.cpu().numpy()
+            current_q_np = current_q_values.squeeze().cpu().numpy()
+
+            # Action distribution in batch
+            unique_actions, action_counts = np.unique(actions_np, return_counts=True)
+            action_dist = {int(a): int(c) for a, c in zip(unique_actions, action_counts)}
+
+            # Reward statistics per action
+            action_rewards = {}
+            for a in unique_actions:
+                mask = actions_np == a
+                action_rewards[int(a)] = {
+                    'mean_r': float(rewards_np[mask].mean()),
+                    'mean_q': float(current_q_np[mask].mean()),
+                    'count': int(mask.sum())
+                }
+
+            # Overall Q vs target comparison
+            q_target_diff = (current_q_np - rewards_np).mean()
+
+            print(f"[RCRL Train] batch actions: {action_dist}")
+            print(f"[RCRL Train] per-action stats: ", end="")
+            for a, stats in sorted(action_rewards.items()):
+                print(f"a{a}:(r={stats['mean_r']:.1f},q={stats['mean_q']:.1f}) ", end="")
+            print()
+            print(f"[RCRL Train] Q-target diff: {q_target_diff:.3f}, loss: {loss.item():.4f}")
 
         # Backpropagation
         self.optimizer.zero_grad()
@@ -482,6 +609,9 @@ class RCRLPlanner(EpisodicAlgorithmPlanner[WorldState, EgoControl]):
         super().reset()
         self._episode_step_count = 0
         self._current_reference_path = None
+        # Clear virtual negative sample tracking
+        self._last_unsafe_indices = []
+        self._last_state_features = None
 
     def plan_trajectory(
         self, observation: WorldState, horizon: int, **kwargs

@@ -533,6 +533,7 @@ def create_planner_config(args, grid_center: Optional[Tuple[float, float]] = Non
         lattice_config = LatticePlannerConfig(
             lateral_offsets=[-2.0, 0.0, 2.0],
             speed_variations=[4.0],
+            extra_low_speed=None,  # 快速测试不需要额外低速
             dt=dt,
         )
         q_value_config = build_q_value_config(n_samples=20)
@@ -540,14 +541,15 @@ def create_planner_config(args, grid_center: Optional[Tuple[float, float]] = Non
         lattice_config = LatticePlannerConfig(
             lateral_offsets=[-4.0, -3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0],
             speed_variations=[3.0, 4.0, 5.0],
+            extra_low_speed=0.2,
             dt=dt,
         )
         q_value_config = build_q_value_config(n_samples=100)
     else:
+        # 默认配置：自动从 global config 读取（不传参数）
         lattice_config = LatticePlannerConfig(
-            lateral_offsets=[-3.0, -2.0, 0.0, 2.0, 3.0],
-            speed_variations=[4.0],
-            dt=dt,
+            dt=dt,  # 只传必要的 dt 参数
+            # lateral_offsets, speed_variations, extra_low_speed 会自动从 global config 读取
         )
         q_value_config = build_q_value_config()
 
@@ -884,8 +886,10 @@ def main():
     print(f"  网格大小: {args.grid_size}m")
     print(f"  种子: {args.seed}")
 
-    # 创建输出目录
-    output_dir = Path(args.output_dir)
+    # 创建输出目录（带时间戳，与PPO等算法一致）
+    timestamp = time.strftime("%Y%m%d_%H%M%S")
+    run_name = f"{args.scenario}_{timestamp}"
+    output_dir = Path(args.output_dir) / run_name
     output_dir.mkdir(parents=True, exist_ok=True)
     print(f"\n输出目录: {output_dir}")
 
@@ -998,8 +1002,8 @@ def main():
     print(f"\n保存Episode统计数据...")
     statistics = planner.get_episode_statistics()
     safety_events = planner.get_safety_events()
-    save_statistics_json(statistics, safety_events, args.output_dir)
-    plot_statistics(statistics, safety_events, args.output_dir)
+    save_statistics_json(statistics, safety_events, str(output_dir))
+    plot_statistics(statistics, safety_events, str(output_dir))
 
     # 清理
     print(f"\n清理资源...")

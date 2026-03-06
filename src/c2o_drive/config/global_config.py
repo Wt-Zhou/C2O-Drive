@@ -33,8 +33,8 @@ class TimeConfig:
 @dataclass 
 class SamplingConfig:
     """采样相关配置"""
-    reachable_set_samples: int = 5000     # 可达集采样数量
-    reachable_set_samples_legacy: int = 5000  # 兼容旧版本的采样数量
+    reachable_set_samples: int = 10000     # 可达集采样数量
+    reachable_set_samples_legacy: int = 10000  # 兼容旧版本的采样数量
     q_value_samples: int = 50           # Q值计算采样数量
     trajectory_samples: int = 50        # 轨迹生成采样数量
 
@@ -83,7 +83,7 @@ class MatchingConfig:
 class RewardConfig:
     """奖励函数相关配置"""
     # 碰撞相关
-    collision_penalty: float = -50.0   # 碰撞惩罚
+    collision_penalty: float = -500.0   # 碰撞惩罚
     collision_threshold: float = 0.01    # 碰撞阈值
 
     # 碰撞检测优化
@@ -255,14 +255,17 @@ class LatticeConfig:
     """Lattice轨迹配置（基于reference path的采样）"""
     lateral_offsets: list = None    # 横向偏移量（米）
     speed_variations: list = None   # 速度变化（m/s）
+    extra_low_speed: Optional[float] = None  # 额外超低速（仅添加一条，方向为0）
     dt: float = 1.0                 # 时间步长（秒）
-    horizon: int = 10               # 预测时间步数
+    horizon: int = 10               # 预测时间步数（增加以允许更长的episode）
 
     def __post_init__(self):
         if self.lateral_offsets is None:
             self.lateral_offsets = [-5.0, -2.5, 0.0, 2.5, 5.0]  # C2OSR标准配置
         if self.speed_variations is None:
-            self.speed_variations = [1.0, 3.0,6.0]  # C2OSR标准配置
+            self.speed_variations = [1.0, 3.0, 6.0]  # C2OSR标准配置
+        if self.extra_low_speed is None:
+            self.extra_low_speed = 0.2
 
     @property
     def num_trajectories(self) -> int:
@@ -275,7 +278,8 @@ class LatticeConfig:
             - lateral_offsets=[-3,-2,0,2,3], speed_variations=[4.0] → num_trajectories=5
             - lateral_offsets=[-3,-2,0,2,3], speed_variations=[4,6,8] → num_trajectories=15
         """
-        return len(self.lateral_offsets) * len(self.speed_variations)
+        base = len(self.lateral_offsets) * len(self.speed_variations)
+        return base + (1 if self.extra_low_speed is not None else 0)
 
 
 @dataclass
@@ -330,7 +334,7 @@ class CarlaConfig:
 class SafetyConfig:
     """安全和预测评估相关配置"""
     # Near miss detection
-    near_miss_threshold_m: float = 3.0       # Near miss距离阈值（米）
+    near_miss_threshold_m: float = 4       # Near miss距离阈值（米）
 
     # Confidence set configuration
     confidence_level: float = 0.95           # Confidence set置信水平（95%）

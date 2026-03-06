@@ -137,16 +137,39 @@ class CarlaEnvironment(DrivingEnvironment[WorldState, EgoControl]):
             autopilot = scenario_def.autopilot
 
         # 使用simulator创建场景
+        # 传递scenario的metadata以支持不同类型的agent（如自行车）
+        metadata = scenario_def.metadata if scenario_def is not None else None
         self._current_state = self.simulator.create_scenario(
             ego_spawn=ego_spawn,
             agent_spawns=agent_spawns,
             agent_autopilot=autopilot,
+            metadata=metadata,
         )
 
         self._step_count = 0
         self._episode_reward = 0.0
         self._episode_trajectory = []  # 清空轨迹记录
         self._previous_action = None
+
+        # 保存初始位置和朝向，用于计算中心线偏离
+        # ego_spawn格式: (x, y, z, yaw)
+        self._initial_ego_spawn = scenario_def.ego_spawn if scenario_def else (0, 0, 0, 0)
+        self._initial_yaw = self._initial_ego_spawn[3]  # yaw角度（度）
+
+        # 存储场景名称和预定义的agent轨迹（如果有）
+        self._scenario_name = scenario_def.name if scenario_def else None
+        self._agent_trajectories = None
+        self._agent_initial_z = {}  # 存储每个agent的初始Z坐标（用于保持高度）
+        if scenario_def is not None and scenario_def.metadata is not None:
+            self._agent_trajectories = scenario_def.metadata.get('agent_trajectories')
+
+        # 记录所有agent的初始Z坐标
+        if hasattr(self.simulator, 'env_vehicles'):
+            for i, vehicle in enumerate(self.simulator.env_vehicles):
+                try:
+                    self._agent_initial_z[i] = vehicle.get_location().z
+                except:
+                    self._agent_initial_z[i] = 0.5  # 默认地面高度
 
         reference_path = options.get('reference_path')
         if reference_path is None and scenario_def is not None:
@@ -180,34 +203,192 @@ class CarlaEnvironment(DrivingEnvironment[WorldState, EgoControl]):
         # 执行动作，考虑CARLA内部更小的时间步
         next_state = self._current_state
         collision_occurred = False
+
+        # 如果有预定义的agent轨迹，执行它们
+        if self._agent_trajectories is not None:
+            for agent_idx, trajectory in self._agent_trajectories.items():
+                if agent_idx < len(self.simulator.env_vehicles) and self._step_count < len(trajectory) - 1:
+                    # 获取当前和下一个位置
+                    current_pos = trajectory[self._step_count]
+                    next_pos = trajectory[self._step_count + 1]
+
+                    # 为该车辆设置目标速度向量
+                    vehicle = self.simulator.env_vehicles[agent_idx]
+
+                    # 跳过静态障碍物
+                    if 'static' in vehicle.type_id.lower() or 'prop' in vehicle.type_id.lower():
+                        continue
+
+                    # 判断是否是行人
+                    is_walker = 'walker' in vehicle.type_id.lower() or 'pedestrian' in vehicle.type_id.lower()
+
+                    if is_walker:
+                        # 行人使用直接位置和速度控制（不使用导航系统）
+                        dx = next_pos[0] - current_pos[0]
+                        dy = next_pos[1] - current_pos[1]
+
+                        # 计算速度
+                        vx = dx / self.dt
+                        vy = dy / self.dt
+
+                        try:
+                            from carla import Vector3D, Transform, Location, Rotation
+                            import math
+
+                            # 计算朝向
+                            if abs(dx) > 0.001 or abs(dy) > 0.001:
+                                target_yaw = math.degrees(math.atan2(dy, dx))
+                            else:
+                                # 如果几乎不动，保持当前朝向
+                                target_yaw = vehicle.get_transform().rotation.yaw
+
+                            # 直接设置位置和朝向
+                            # 如果轨迹点包含Z坐标，使用它；否则使用默认地面高度
+                            z_height = next_pos[2] if len(next_pos) >= 3 else 0.5
+                            new_location = Location(x=next_pos[0], y=next_pos[1], z=z_height)
+                            new_rotation = Rotation(yaw=target_yaw, pitch=0, roll=0)
+                            new_transform = Transform(new_location, new_rotation)
+                            vehicle.set_transform(new_transform)
+
+                        except Exception as e:
+                            pass
+                    else:
+                        # 车辆使用直接位置控制（类似行人）
+                        dx = next_pos[0] - current_pos[0]
+                        dy = next_pos[1] - current_pos[1]
+
+                        # 轨迹控制已验证正常工作
+                        # if agent_idx == 0 and self._step_count < 3:
+                        #     actual_loc = vehicle.get_location()
+                        #     print(f"🚗 Agent {agent_idx} 轨迹控制: step={self._step_count}, "
+                        #           f"实际位置=({actual_loc.x:.1f}, {actual_loc.y:.1f})")
+
+                        # 计算朝向
+                        import math
+                        if abs(dx) > 0.01 or abs(dy) > 0.01:
+                            target_yaw = math.degrees(math.atan2(dy, dx))
+
+                            # 直接设置位置和朝向（确保车辆真的移动）
+                            try:
+                                from carla import Transform, Location, Rotation
+                                current_transform = vehicle.get_transform()
+
+                                # 如果轨迹点包含Z坐标（3元组），使用它
+                                # 否则使用当前Z坐标，让车辆跟随地面（避免在下坡时悬空）
+                                if len(next_pos) >= 3:
+                                    z_height = next_pos[2]
+                                else:
+                                    z_height = current_transform.location.z
+
+                                # 直接设置到目标位置
+                                new_location = Location(x=next_pos[0], y=next_pos[1], z=z_height)
+                                # 保持当前pitch（适应地形坡度），只设置yaw和roll=0
+                                new_rotation = Rotation(
+                                    pitch=current_transform.rotation.pitch,  # 保持当前pitch，适应地形
+                                    yaw=target_yaw,
+                                    roll=0.0   # 保持水平，避免侧翻
+                                )
+                                new_transform = Transform(new_location, new_rotation)
+                                vehicle.set_transform(new_transform)
+                            except Exception as e:
+                                print(f"⚠️ 设置车辆{agent_idx}位置失败: {e}")
+                                pass
+
         for _ in range(self._substeps):
             next_state = self.simulator.step(action)
             if self._check_collision(next_state):
                 collision_occurred = True
                 break
 
-        # 计算奖励
-        reward = self._calculate_reward(
-            self._current_state,
-            action,
-            next_state,
-        )
-
         # 检测终止条件
         terminated = collision_occurred or self._check_collision(next_state)
         truncated = (self._step_count >= self.max_episode_steps - 1)
 
-        # 计算动力学信息（用于奖励和info）
+        # 计算动力学信息（用于奖励和info）- 必须在reward计算之前
         acceleration = self._calculate_acceleration(action, next_state)
         jerk = self._calculate_jerk(action)
 
         # 获取碰撞传感器状态
         collision_sensor_triggered = self.simulator.is_collision_occurred() if self.simulator else False
 
+        # 检测near-miss（使用OBB扩大1米检测）
+        near_miss_detected = False
+        min_distance_to_agents = float('inf')
+        if self.simulator:
+            buffer_m = 1.0  # OBB扩展距离：车辆尺寸+1米buffer
+            near_miss_detected, min_distance_to_agents = self.simulator.check_near_miss(buffer_m)
+
+        # 计算中心线偏离和前进距离（根据初始yaw判断沿哪个轴移动）
+        # CARLA坐标系: yaw=0°朝东(+X), 90°朝南(+Y), 180°朝西(-X), -90°/270°朝北(-Y)
+        ego_x, ego_y = next_state.ego.position_m
+        prev_x, prev_y = self._current_state.ego.position_m
+        init_x, init_y = self._initial_ego_spawn[0], self._initial_ego_spawn[1]
+        yaw = self._initial_yaw
+
+        # 判断主要移动方向，计算横向偏离和前进距离
+        # yaw接近0°：朝东(+X)，前进=dx，偏离=|dy|
+        # yaw接近90°：朝南(+Y)，前进=dy，偏离=|dx|
+        # yaw接近180°：朝西(-X)，前进=-dx，偏离=|dy|
+        # yaw接近-90°：朝北(-Y)，前进=-dy，偏离=|dx|
+        out_of_lane = False
+        out_of_lane_distance = 0.0
+
+        if abs(yaw) < 45:
+            # 朝东(+X)
+            lateral_deviation = abs(ego_y - init_y)
+            forward_progress = ego_x - prev_x
+            if ego_y < -136.0:
+                out_of_lane = True
+                out_of_lane_distance = -136.0 - ego_y
+        elif abs(yaw) > 135:
+            # 朝西(-X)
+            lateral_deviation = abs(ego_y - init_y)
+            forward_progress = prev_x - ego_x
+        elif yaw > 0:
+            # 朝南(+Y)，yaw在45°~135°之间
+            lateral_deviation = abs(ego_x - init_x)
+            forward_progress = ego_y - prev_y
+        else:
+            # 朝北(-Y)，yaw在-135°~-45°之间
+            lateral_deviation = abs(ego_x - init_x)
+            forward_progress = prev_y - ego_y
+            if ego_x < 4.5:
+                out_of_lane = True
+                out_of_lane_distance = 4.5 - ego_x
+            elif ego_x > 10:
+                out_of_lane = True
+                out_of_lane_distance = ego_x - 9.5
+
+        # 构建info字典 - 必须在reward计算之前传入
+        info = {
+            'collision': terminated,
+            'collision_sensor': collision_sensor_triggered,
+            'near_miss': near_miss_detected,
+            'min_distance_to_agents': min_distance_to_agents,
+            'step': self._step_count,
+            'acceleration': acceleration,
+            'jerk': jerk,
+            'lateral_deviation': lateral_deviation,
+            'forward_progress': forward_progress,
+            'out_of_lane': out_of_lane,
+            'out_of_lane_distance': out_of_lane_distance,
+        }
+
+        # 计算奖励（传入info字典）
+        reward = self._calculate_reward(
+            self._current_state,
+            action,
+            next_state,
+            info,
+        )
+
         # 更新状态
         self._current_state = next_state
         self._step_count += 1
         self._episode_reward += reward
+
+        # 更新info中的episode_reward
+        info['episode_reward'] = self._episode_reward
 
         # 记录轨迹
         self._episode_trajectory.append({
@@ -221,16 +402,6 @@ class CarlaEnvironment(DrivingEnvironment[WorldState, EgoControl]):
             'jerk': jerk,
         })
         self._previous_action = action
-
-        # 完善info字典
-        info = {
-            'collision': terminated,
-            'collision_sensor': collision_sensor_triggered,
-            'step': self._step_count,
-            'episode_reward': self._episode_reward,
-            'acceleration': acceleration,
-            'jerk': jerk,
-        }
 
         return StepResult(
             observation=next_state,
@@ -246,28 +417,49 @@ class CarlaEnvironment(DrivingEnvironment[WorldState, EgoControl]):
         state: WorldState,
         action: EgoControl,
         next_state: WorldState,
+        info: dict,
     ) -> float:
         """计算奖励"""
-        return self.reward_fn.compute(state, action, next_state, {})
+        return self.reward_fn.compute(state, action, next_state, info)
 
     def _check_collision(self, state: WorldState) -> bool:
         """检测是否发生碰撞
 
-        优先使用CARLA碰撞传感器数据，辅以距离检测作为备份。
+        使用CARLA碰撞传感器数据。
         """
-        # 优先使用CARLA碰撞传感器
+        # 使用CARLA碰撞传感器
         if self.simulator and self.simulator.is_collision_occurred():
+            print(f"⚠️ 碰撞传感器触发！自车位置: {state.ego.position_m}")
             return True
 
-        # 备份：简单距离检测（考虑车辆半径）
-        ego_pos = np.array(state.ego.position_m)
-        collision_threshold = 3.5  # 车辆半径约1.5-2m，安全距离3.5m
-
-        for agent in state.agents:
-            agent_pos = np.array(agent.position_m)
-            distance = np.linalg.norm(ego_pos - agent_pos)
-            if distance < collision_threshold:
-                return True
+        # # 备份：简单距离检测（根据agent类型使用不同阈值）
+        # ego_pos = np.array(state.ego.position_m)
+        #
+        # # 导入AgentType枚举
+        # from c2o_drive.core.types import AgentType
+        #
+        # for agent in state.agents:
+        #     agent_pos = np.array(agent.position_m)
+        #     distance = np.linalg.norm(ego_pos - agent_pos)
+        #
+        #     # 根据agent类型设置不同的碰撞阈值
+        #     if agent.agent_type == AgentType.BICYCLE:
+        #         collision_threshold = 2.0  # 自行车：较小的碰撞距离
+        #     elif agent.agent_type == AgentType.PEDESTRIAN:
+        #         collision_threshold = 1.5  # 行人：最小的碰撞距离
+        #     elif agent.agent_type == AgentType.MOTORCYCLE:
+        #         collision_threshold = 2.5  # 摩托车：中等碰撞距离
+        #     elif agent.agent_type == AgentType.OBSTACLE:
+        #         collision_threshold = 0.5  # 静态障碍物（锥桶、箱子）
+        #     else:  # VEHICLE
+        #         collision_threshold = 3.5  # 汽车：较大的碰撞距离
+        #
+        #     if distance < collision_threshold:
+        #         print(f"⚠️ 距离碰撞检测触发！")
+        #         print(f"   自车位置: {state.ego.position_m}")
+        #         print(f"   {agent.agent_type.value}位置: {agent.position_m}")
+        #         print(f"   距离: {distance:.2f}m < 阈值: {collision_threshold}m")
+        #         return True
 
         return False
 

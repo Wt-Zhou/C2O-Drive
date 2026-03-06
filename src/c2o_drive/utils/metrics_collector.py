@@ -8,7 +8,7 @@ training metrics across different RL algorithms (PPO, SAC, Rainbow DQN, RCRL, C2
 import json
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Any
+from typing import Dict, List, Optional, Any, Tuple
 import numpy as np
 
 
@@ -163,6 +163,13 @@ class MetricsCollector:
                    if ep.get('q_value_mean') is not None]
 
         # Compute summary
+        episodes_to_80 = self.get_episodes_to_threshold(0.8)
+        episodes_to_90 = self.get_episodes_to_threshold(0.9)
+        steps_to_80 = self.get_steps_to_threshold(0.8)
+        steps_to_90 = self.get_steps_to_threshold(0.9)
+        collisions_before_80, near_misses_before_80 = self.get_events_before_threshold(0.8)
+        collisions_before_90, near_misses_before_90 = self.get_events_before_threshold(0.9)
+
         summary = {
             'algorithm': self.algorithm_name,
             'scenario': self.scenario_name,
@@ -194,8 +201,14 @@ class MetricsCollector:
             'q_value_std': float(np.std(q_values)) if q_values else None,
 
             # Sample efficiency metrics (episodes to reach X% of final performance)
-            'episodes_to_80_percent': self.get_episodes_to_threshold(0.8),
-            'episodes_to_90_percent': self.get_episodes_to_threshold(0.9),
+            'episodes_to_80_percent': episodes_to_80,
+            'episodes_to_90_percent': episodes_to_90,
+            'steps_to_80_percent': steps_to_80,
+            'steps_to_90_percent': steps_to_90,
+            'collisions_before_80_percent': collisions_before_80,
+            'collisions_before_90_percent': collisions_before_90,
+            'near_misses_before_80_percent': near_misses_before_80,
+            'near_misses_before_90_percent': near_misses_before_90,
         }
 
         # Algorithm-specific metrics
@@ -230,7 +243,13 @@ class MetricsCollector:
 
         return moving_avg
 
-    def get_episodes_to_threshold(self, threshold: float = 0.9, window: int = 100) -> Optional[int]:
+    def get_episodes_to_threshold(
+        self,
+        threshold: float = 0.9,
+        window: int = 30,
+        consecutive: int = 5,
+        min_start: Optional[int] = None,
+    ) -> Optional[int]:
         """
         Calculate the episode number when moving average first reaches
         (threshold) percent of the improvement from initial to final performance.
@@ -241,7 +260,9 @@ class MetricsCollector:
 
         Args:
             threshold: Performance threshold as fraction (default 0.9 for 90%)
-            window: Moving average window size (default 100)
+            window: Moving average window size (default 30)
+            consecutive: Required consecutive windows meeting threshold (default 5)
+            min_start: Minimum episode index (1-based) to start counting (default: window)
 
         Returns:
             Episode number (1-indexed) when threshold is first reached,
@@ -269,23 +290,92 @@ class MetricsCollector:
         improvement = final_avg - initial_avg
         target = initial_avg + threshold * improvement
 
-        # Calculate moving average and find first crossing
+        # Calculate moving average and find first sustained crossing
+        start_episode = min_start if min_start is not None else window
+        consecutive_hits = 0
         for i in range(len(rewards)):
             start_idx = max(0, i - window + 1)
             window_values = rewards[start_idx:i+1]
             avg = np.mean(window_values)
+
+            # Require full window and minimum start episode
+            if i + 1 < start_episode or (i - start_idx + 1) < window:
+                consecutive_hits = 0
+                continue
 
             # Check if we've reached the target
             # For positive improvement (final > initial): avg >= target
             # For negative improvement (final < initial): avg <= target
             if improvement >= 0:
                 if avg >= target:
-                    return i + 1
+                    consecutive_hits += 1
+                else:
+                    consecutive_hits = 0
             else:
                 if avg <= target:
-                    return i + 1
+                    consecutive_hits += 1
+                else:
+                    consecutive_hits = 0
+
+            if consecutive_hits >= consecutive:
+                return i + 1
 
         return None  # Never reached target
+
+    def get_steps_to_threshold(
+        self,
+        threshold: float = 0.9,
+        window: int = 30,
+        consecutive: int = 5,
+        min_start: Optional[int] = None,
+    ) -> Optional[int]:
+        """Calculate total steps needed to reach the threshold episode.
+
+        Args:
+            threshold: Performance threshold as fraction (default 0.9)
+            window: Moving average window size (default 30)
+            consecutive: Required consecutive windows meeting threshold (default 5)
+            min_start: Minimum episode index (1-based) to start counting (default: window)
+
+        Returns:
+            Total steps up to the first episode that reaches the threshold,
+            or None if never reached or insufficient data.
+        """
+        episode_idx = self.get_episodes_to_threshold(
+            threshold, window=window, consecutive=consecutive, min_start=min_start
+        )
+        if episode_idx is None:
+            return None
+        return sum(ep['steps'] for ep in self.episodes[:episode_idx])
+
+    def get_events_before_threshold(
+        self,
+        threshold: float = 0.9,
+        window: int = 30,
+        consecutive: int = 5,
+        min_start: Optional[int] = None,
+    ) -> Tuple[Optional[int], Optional[int]]:
+        """Count collisions and near-misses before reaching threshold.
+
+        Args:
+            threshold: Performance threshold as fraction (default 0.9)
+            window: Moving average window size (default 30)
+            consecutive: Required consecutive windows meeting threshold (default 5)
+            min_start: Minimum episode index (1-based) to start counting (default: window)
+
+        Returns:
+            (collisions, near_misses) up to the threshold episode,
+            or (None, None) if threshold never reached.
+        """
+        episode_idx = self.get_episodes_to_threshold(
+            threshold, window=window, consecutive=consecutive, min_start=min_start
+        )
+        if episode_idx is None:
+            return None, None
+        subset = self.episodes[:episode_idx]
+        collisions = sum(1 for ep in subset if ep['collision'])
+        near_misses = sum(1 for ep in subset if ep['near_miss'])
+        return collisions, near_misses
 
     def save(self, filepath: Optional[str] = None) -> str:
         """
@@ -404,6 +494,16 @@ class MetricsCollector:
             print(f"\n  Decision Quality:")
             print(f"    Avg Q-value:      {summary['avg_q_value']:.2f}")
             print(f"    Q-value Std:      {summary['q_value_std']:.2f}")
+
+        print(f"\n  Sample Efficiency:")
+        print(f"    Episodes to 80%:  {summary['episodes_to_80_percent']}")
+        print(f"    Steps to 80%:     {summary['steps_to_80_percent']}")
+        print(f"    Collisions <80%:  {summary['collisions_before_80_percent']}")
+        print(f"    Near-miss <80%:   {summary['near_misses_before_80_percent']}")
+        print(f"    Episodes to 90%:  {summary['episodes_to_90_percent']}")
+        print(f"    Steps to 90%:     {summary['steps_to_90_percent']}")
+        print(f"    Collisions <90%:  {summary['collisions_before_90_percent']}")
+        print(f"    Near-miss <90%:   {summary['near_misses_before_90_percent']}")
 
         if self.algorithm_name == 'RCRL':
             print(f"\n  RCRL Safety:")

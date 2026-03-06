@@ -9,7 +9,7 @@ import glob
 import os
 import sys
 import math
-from typing import List, Tuple, Optional, Dict, Union
+from typing import List, Tuple, Optional, Dict, Union, Any
 
 # CARLA路径设置 - 智能查找
 def _find_and_add_carla_egg():
@@ -168,6 +168,7 @@ class CarlaSimulator:
         self.ego_collision_sensor = None
         self.ego_collision_occurred = False
         self.env_vehicles = []
+        self.walker_controllers = {}  # 行人控制器字典 {agent_index: controller}
         self.current_time = 0.0
 
         # 相机设置
@@ -200,24 +201,34 @@ class CarlaSimulator:
         self.ego_collision_occurred = True
         print(f"⚠️ 碰撞检测: 自车与 {event.other_actor.type_id} 发生碰撞")
 
-    def _update_camera(self, follow_ego: bool = True):
-        """更新相机位置，聚焦自车俯视图
+    def _update_camera(self, follow_ego: bool = True, fixed_position: tuple = None):
+        """更新相机位置，聚焦自车俯视图或固定位置
 
         Args:
             follow_ego: 是否跟随自车
+            fixed_position: 固定相机位置(x, y)，如果指定则忽略follow_ego
         """
-        if not follow_ego or self.ego_vehicle is None:
+        if self.ego_vehicle is None and fixed_position is None:
             return
 
-        # 获取自车位置
-        ego_location = self.ego_vehicle.get_location()
-
-        # 设置相机到自车正上方
-        camera_location = Location(
-            x=ego_location.x,
-            y=ego_location.y,
-            z=ego_location.z + self.camera_height
-        )
+        # 如果指定了固定位置，使用固定位置
+        if fixed_position is not None:
+            camera_location = Location(
+                x=fixed_position[0],
+                y=fixed_position[1],
+                z=self.camera_height
+            )
+        elif follow_ego and self.ego_vehicle is not None:
+            # 获取自车位置
+            ego_location = self.ego_vehicle.get_location()
+            # 设置相机到自车正上方
+            camera_location = Location(
+                x=ego_location.x,
+                y=ego_location.y,
+                z=ego_location.z + self.camera_height
+            )
+        else:
+            return
 
         camera_rotation = Rotation(
             pitch=self.camera_pitch,
@@ -242,7 +253,8 @@ class CarlaSimulator:
     def create_scenario(self,
                        ego_spawn: Transform,
                        agent_spawns: List[Transform] = None,
-                       agent_autopilot: bool = False) -> WorldState:
+                       agent_autopilot: bool = False,
+                       metadata: Dict[str, Any] = None) -> WorldState:
         """创建场景并返回初始WorldState
 
         Args:
@@ -285,14 +297,36 @@ class CarlaSimulator:
         self.ego_collision_sensor.listen(self._on_collision)
         self.ego_collision_occurred = False
 
-        # 生成环境车辆
+        # 生成环境车辆（包括行人和静态障碍物）
         self.env_vehicles = []
+        self.walker_controllers = {}
         if agent_spawns:
             for i, spawn in enumerate(agent_spawns):
+                # 根据metadata选择正确的blueprint
+                is_walker = False
+                is_static = False
+                if metadata and 'agent_blueprints' in metadata and i < len(metadata['agent_blueprints']):
+                    blueprint_id = metadata['agent_blueprints'][i]
+                    if blueprint_id:
+                        if 'walker' in blueprint_id.lower():
+                            is_walker = True
+                        elif 'static' in blueprint_id.lower() or 'prop' in blueprint_id.lower():
+                            is_static = True
+                        agent_bp = self.world.get_blueprint_library().find(blueprint_id)
+                    else:
+                        agent_bp = self.env_bp  # 使用默认汽车blueprint
+                else:
+                    agent_bp = self.env_bp  # 使用默认汽车blueprint
+
+                # 设置颜色（自行车、行人和静态物体不需要颜色属性）
+                if not is_walker and not is_static and 'bicycle' not in agent_bp.id and 'bike' not in agent_bp.id:
+                    if agent_bp.has_attribute('color'):
+                        agent_bp.set_attribute('color', '255,0,0')  # 红色
+
                 vehicle = None
                 transform = spawn
                 for attempt in range(10):
-                    candidate = self.world.try_spawn_actor(self.env_bp, transform)
+                    candidate = self.world.try_spawn_actor(agent_bp, transform)
                     if candidate is not None:
                         vehicle = candidate
                         break
@@ -311,15 +345,55 @@ class CarlaSimulator:
 
                 self.env_vehicles.append(vehicle)
 
-                # 设置初始速度（朝向车辆前方）
-                import math
-                yaw_rad = math.radians(transform.rotation.yaw)
-                initial_velocity = Vector3D(
-                    x=2.0 * math.cos(yaw_rad),  # 初始速度2m/s
-                    y=2.0 * math.sin(yaw_rad),
-                    z=0
-                )
-                vehicle.set_target_velocity(initial_velocity)
+                # 静态障碍物不需要速度和控制器
+                if is_static:
+                    print(f"✓ 静态障碍物{i+1} ({agent_bp.id}) 已生成")
+                    continue
+
+                # 确保自行车启用physics simulation（关键：自行车默认可能关闭physics）
+                if 'bike' in agent_bp.id or 'bicycle' in agent_bp.id:
+                    vehicle.set_simulate_physics(True)
+                    # 打印自行车的bounding box信息，诊断碰撞检测问题
+                    bbox = vehicle.bounding_box.extent
+                    print(f"✓ 自行车{i+1} physics simulation已启用, bbox=(length={bbox.x*2:.2f}m, width={bbox.y*2:.2f}m, height={bbox.z*2:.2f}m)")
+
+                # 为行人创建AI控制器
+                if is_walker:
+                    # 确保行人启用physics simulation（关键：行人默认可能关闭physics）
+                    vehicle.set_simulate_physics(True)
+                    # 打印行人的bounding box信息，诊断碰撞检测问题
+                    bbox = vehicle.bounding_box.extent
+                    print(f"✓ 行人{i+1} physics simulation已启用, bbox=(length={bbox.x*2:.2f}m, width={bbox.y*2:.2f}m, height={bbox.z*2:.2f}m)")
+
+                    initial_speed = 2.2  # 行人速度（加快：从1.3改为2.2 m/s）
+                    walker_controller_bp = self.world.get_blueprint_library().find('controller.ai.walker')
+                    walker_controller = self.world.spawn_actor(walker_controller_bp, carla.Transform(), vehicle)
+                    self.walker_controllers[i] = walker_controller  # 使用agent索引作为key
+                    # 启动行人AI
+                    walker_controller.start()
+                    walker_controller.set_max_speed(initial_speed)  # 设置最大速度
+                else:
+                    # 设置初始速度（车辆和自行车）
+                    import math
+                    yaw_rad = math.radians(transform.rotation.yaw)
+
+                    # 根据agent类型设置不同的初始速度
+                    if 'bike' in agent_bp.id or 'bicycle' in agent_bp.id:
+                        initial_speed = 1.5  # 自行车速度 m/s
+                    else:
+                        # 对向车辆（索引0）速度更快一些
+                        if i == 0:
+                            initial_speed = 1.8
+                              # 对向车辆速度 m/s
+                        else:
+                            initial_speed = 2.0  # 其他车辆速度 m/s
+
+                    initial_velocity = Vector3D(
+                        x=initial_speed * math.cos(yaw_rad),
+                        y=initial_speed * math.sin(yaw_rad),
+                        z=0
+                    )
+                    vehicle.set_target_velocity(initial_velocity)
 
                 # 配置交通管理器
                 if agent_autopilot:
@@ -327,20 +401,31 @@ class CarlaSimulator:
                     self.tm.ignore_signs_percentage(vehicle, 100)
                     self.tm.ignore_lights_percentage(vehicle, 100)
 
-                print(f"  - 环境车辆{i+1}: 位置=({transform.location.x:.1f}, {transform.location.y:.1f}), "
-                      f"朝向={transform.rotation.yaw:.1f}°, 速度=2m/s")
+                # 获取agent类型名称
+                agent_type_name = "行人" if is_walker else ("自行车" if 'bike' in agent_bp.id or 'bicycle' in agent_bp.id else "车辆")
+                print(f"  - {agent_type_name}{i+1}: 位置=({transform.location.x:.1f}, {transform.location.y:.1f}), "
+                      f"朝向={transform.rotation.yaw:.1f}°, 速度={initial_speed}m/s")
 
         # 前进一个时间步
         self.world.tick()
         self.current_time = 0.0
 
-        # 更新相机到自车俯视图
-        self._update_camera()
+        # 设置固定视角相机（仅在创建场景时设置一次）
+        # 从metadata读取相机位置（如果有）
+        camera_pos = None
+        if metadata and 'camera_position' in metadata:
+            camera_pos = metadata['camera_position']
+            print(f"📷 使用场景指定的相机位置: ({camera_pos[0]}, {camera_pos[1]})")
+
+        self._update_camera(fixed_position=camera_pos)
 
         # 返回初始WorldState
         world_state = self.get_world_state()
         print(f"✅ 场景已创建: 自车 + {len(self.env_vehicles)} 环境车辆")
-        print(f"📷 相机已聚焦到自车俯视图 (高度={self.camera_height}m)")
+        if camera_pos:
+            print(f"📷 相机设置为固定位置 ({camera_pos[0]}, {camera_pos[1]}) 俯视图 (高度={self.camera_height}m)")
+        else:
+            print(f"📷 相机设置为跟随自车俯视图 (高度={self.camera_height}m)")
         return world_state
 
     def get_world_state(self) -> WorldState:
@@ -375,12 +460,26 @@ class CarlaSimulator:
             v_vel = vehicle.get_velocity()
             v_rot = vehicle.get_transform().rotation
 
+            # 根据actor的blueprint判断agent类型
+            blueprint_id = vehicle.type_id
+            if 'walker' in blueprint_id.lower() or 'pedestrian' in blueprint_id.lower():
+                agent_type = AgentType.PEDESTRIAN
+            elif 'bike' in blueprint_id.lower() or 'bicycle' in blueprint_id.lower():
+                agent_type = AgentType.BICYCLE
+            elif 'motorcycle' in blueprint_id.lower():
+                agent_type = AgentType.MOTORCYCLE
+            elif 'static' in blueprint_id.lower() or 'prop' in blueprint_id.lower():
+                # 静态障碍物（锥桶、箱子等）
+                agent_type = AgentType.OBSTACLE
+            else:
+                agent_type = AgentType.VEHICLE
+
             agent_state = AgentState(
                 agent_id=f"vehicle-{vehicle.id}",  # 使用CARLA actor ID确保唯一性
                 position_m=(v_loc.x, v_loc.y),
                 velocity_mps=(v_vel.x, v_vel.y),
                 heading_rad=math.radians(v_rot.yaw),
-                agent_type=AgentType.VEHICLE
+                agent_type=agent_type
             )
             agents.append(agent_state)
             valid_vehicles.append(vehicle)  # 只保留有效的vehicle
@@ -429,8 +528,8 @@ class CarlaSimulator:
         self.world.tick()
         self.current_time += self.dt
 
-        # 更新相机跟随自车
-        self._update_camera()
+        # 相机固定视角，不跟随自车
+        # self._update_camera()
 
         return self.get_world_state()
 
@@ -495,8 +594,8 @@ class CarlaSimulator:
                 self.world.tick()
                 self.current_time += self.dt
 
-                # 更新相机跟随自车
-                self._update_camera()
+                # 相机固定视角，不跟随
+                # self._update_camera()
 
                 # 记录WorldState
                 world_states.append(self.get_world_state())
@@ -534,8 +633,8 @@ class CarlaSimulator:
                 self.world.tick()
                 self.current_time += self.dt
 
-                # 更新相机跟随自车
-                self._update_camera()
+                # 相机固定视角，不跟随
+                # self._update_camera()
 
                 # 记录WorldState
                 world_states.append(self.get_world_state())
@@ -546,8 +645,109 @@ class CarlaSimulator:
         """检查是否发生碰撞"""
         return self.ego_collision_occurred
 
+    def check_near_miss(self, buffer_m: float = 2.0) -> Tuple[bool, float]:
+        """使用OBB碰撞检测判断near-miss
+
+        创建一个扩大buffer_m的ego OBB，用SAT检测是否与agents碰撞。
+        如果扩大版碰撞但真实版不碰撞 → near-miss
+
+        Args:
+            buffer_m: 扩大的buffer距离（米）
+
+        Returns:
+            (near_miss, min_distance): near-miss标志和最小中心距离
+        """
+        from c2o_drive.utils.collision import ShapeBasedCollisionDetector, VehicleShape
+        from c2o_drive.core.types import AgentType, AgentDynamicsParams
+
+        if self.ego_vehicle is None or not self.env_vehicles:
+            return False, float('inf')
+
+        detector = ShapeBasedCollisionDetector()
+
+        # 获取ego信息
+        ego_transform = self.ego_vehicle.get_transform()
+        ego_location = ego_transform.location
+        ego_rotation = ego_transform.rotation
+        ego_bbox = self.ego_vehicle.bounding_box.extent
+        ego_heading = ego_rotation.yaw * 3.14159 / 180.0  # 转换为弧度
+
+        # 创建真实ego shape
+        ego_shape_real = VehicleShape(
+            center=(ego_location.x, ego_location.y),
+            length=ego_bbox.x * 2,  # extent是半长
+            width=ego_bbox.y * 2,   # extent是半宽
+            heading=ego_heading
+        )
+
+        # 创建扩大版ego shape
+        ego_shape_expanded = VehicleShape(
+            center=(ego_location.x, ego_location.y),
+            length=ego_bbox.x * 2 + buffer_m * 2,  # 长度方向扩大buffer_m
+            width=ego_bbox.y * 2 + buffer_m * 2,   # 宽度方向扩大buffer_m
+            heading=ego_heading
+        )
+
+        near_miss = False
+        min_distance = float('inf')
+
+        for agent_vehicle in self.env_vehicles:
+            if agent_vehicle is None or not agent_vehicle.is_alive:
+                continue
+
+            agent_transform = agent_vehicle.get_transform()
+            agent_location = agent_transform.location
+            agent_rotation = agent_transform.rotation
+            agent_bbox = agent_vehicle.bounding_box.extent
+            agent_heading = agent_rotation.yaw * 3.14159 / 180.0
+
+            # 检查agent的bounding box是否有效
+            if agent_bbox.x < 0.01 or agent_bbox.y < 0.01:
+                # Bounding box异常，使用默认尺寸作为fallback
+                agent_type_id = agent_vehicle.type_id.lower()
+                print(f"⚠️ 警告: Agent {agent_vehicle.type_id} 的bounding box异常: extent=({agent_bbox.x:.3f}, {agent_bbox.y:.3f}, {agent_bbox.z:.3f})")
+
+                # 根据agent类型使用不同的fallback尺寸
+                if 'walker' in agent_type_id or 'pedestrian' in agent_type_id:
+                    # 行人尺寸：长0.8m × 宽0.6m × 高1.8m（增大碰撞box）
+                    agent_bbox_fallback = type('obj', (object,), {'x': 0.4, 'y': 0.3, 'z': 0.9})()
+                    print(f"  → 使用行人默认尺寸: (0.8m × 0.6m × 1.8m)")
+                elif 'bike' in agent_type_id or 'bicycle' in agent_type_id:
+                    # 自行车尺寸：长1.8m × 宽0.6m × 高1.5m
+                    agent_bbox_fallback = type('obj', (object,), {'x': 0.9, 'y': 0.3, 'z': 0.75})()
+                    print(f"  → 使用自行车默认尺寸: (1.8m × 0.6m × 1.5m)")
+                else:
+                    # 默认车辆尺寸：长4.5m × 宽1.8m × 高1.5m
+                    agent_bbox_fallback = type('obj', (object,), {'x': 2.25, 'y': 0.9, 'z': 0.75})()
+                    print(f"  → 使用车辆默认尺寸: (4.5m × 1.8m × 1.5m)")
+
+                agent_bbox = agent_bbox_fallback
+
+            # 计算中心距离
+            center_dist = ego_location.distance(agent_location)
+            min_distance = min(min_distance, center_dist)
+
+            # 创建agent shape
+            agent_shape = VehicleShape(
+                center=(agent_location.x, agent_location.y),
+                length=agent_bbox.x * 2,
+                width=agent_bbox.y * 2,
+                heading=agent_heading
+            )
+
+            # 检测扩大版是否碰撞
+            expanded_collision = detector._check_obb_collision(ego_shape_expanded, agent_shape)
+            # 检测真实版是否碰撞（虽然CARLA已经检测了，但这里再确认）
+            real_collision = detector._check_obb_collision(ego_shape_real, agent_shape)
+
+            # Near-miss: 扩大版碰撞 && 真实版不碰撞
+            if expanded_collision and not real_collision:
+                near_miss = True
+
+        return near_miss, min_distance
+
     def cleanup(self):
-        """清理所有车辆和传感器"""
+        """清理所有车辆、行人和传感器"""
         destroyed_ids = set()  # 记录已删除的actor ID，避免重复删除
 
         # 1. 销毁碰撞传感器
@@ -556,36 +756,70 @@ class CarlaSimulator:
             destroyed_ids.add(self.ego_collision_sensor.id)
         self.ego_collision_sensor = None
 
-        # 2. 销毁自车
+        # 2. 销毁行人控制器
+        for agent_idx, controller in self.walker_controllers.items():
+            try:
+                if controller.is_alive:
+                    controller.stop()
+                    controller.destroy()
+                    destroyed_ids.add(controller.id)
+            except Exception:
+                pass
+        self.walker_controllers = {}
+
+        # 3. 销毁自车
         if self.ego_vehicle is not None and self.ego_vehicle.is_alive:
             self.ego_vehicle.destroy()
             destroyed_ids.add(self.ego_vehicle.id)
         self.ego_vehicle = None
 
-        # 3. 销毁env_vehicles列表中的车辆
+        # 4. 销毁env_vehicles列表中的车辆和行人
         for vehicle in self.env_vehicles:
             if vehicle.is_alive:
                 vehicle.destroy()
                 destroyed_ids.add(vehicle.id)
         self.env_vehicles = []
 
-        # 4. 清理残留车辆（添加异常保护，确保单个失败不影响整体清理）
+        # 5. 清理残留的车辆
         try:
             actor_list = self.world.get_actors().filter("*vehicle*")
             for actor in actor_list:
-                # 跳过已删除的actor
                 if actor.id in destroyed_ids:
                     continue
                 try:
-                    # 只删除非hero车辆
-                    role = actor.attributes.get('role_name', '')
-                    if role != "hero" and actor.is_alive:
+                    if actor.is_alive:
                         actor.destroy()
                 except Exception:
-                    # 单个actor删除失败不影响其他actor的清理
                     pass
         except Exception:
-            # get_actors失败不影响前面已完成的清理
+            pass
+
+        # 6. 清理残留的行人
+        try:
+            walker_list = self.world.get_actors().filter("*walker*")
+            for actor in walker_list:
+                if actor.id in destroyed_ids:
+                    continue
+                try:
+                    if actor.is_alive:
+                        actor.destroy()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+        # 7. 清理残留的静态道具（锥桶、箱子等）
+        try:
+            prop_list = self.world.get_actors().filter("*prop*")
+            for actor in prop_list:
+                if actor.id in destroyed_ids:
+                    continue
+                try:
+                    if actor.is_alive:
+                        actor.destroy()
+                except Exception:
+                    pass
+        except Exception:
             pass
 
     def set_vehicle_trajectory(self, vehicle_index: int, trajectory: List[Tuple[float, float]],
@@ -723,8 +957,8 @@ class CarlaSimulator:
             self.world.tick()
             self.current_time += self.dt
 
-            # 更新相机
-            self._update_camera()
+            # 相机固定视角，不跟随
+            # self._update_camera()
 
             # 记录状态
             world_states.append(self.get_world_state())

@@ -13,25 +13,26 @@ from c2o_drive.algorithms.base import PlannerConfig
 
 @dataclass
 class ReachabilityConfig:
-    """Configuration for reachability set computation.
+    """Configuration for geometric reachability set computation.
 
     Attributes:
         horizon: Planning horizon in timesteps (synced from parent)
         dt: Time step duration in seconds (synced from parent)
         use_ego_reachability: Whether to compute ego reachable sets
         use_agent_reachability: Whether to compute agent reachable sets
-        ego_expand_radius: Radius in cells to expand ego trajectory for control error
-        grid_cell_size: Grid cell size in meters (for GridMapper)
-        grid_size: Total grid size in meters (for GridMapper)
+        ego_expansion_margin: Safety margin (m) to expand ego OBB
+        vehicle_lateral_expansion: Lateral expansion (m) for vehicle reachable sets
+        pedestrian_radius_expansion: Radius expansion (m) for pedestrian circles
     """
 
     horizon: int = 10
     dt: float = 0.1
     use_ego_reachability: bool = True
     use_agent_reachability: bool = True
-    ego_expand_radius: int = 1
-    grid_cell_size: float = 0.5
-    grid_size: float = 100.0
+    # Geometric parameters (conservative defaults for safety)
+    ego_expansion_margin: float = 1.0  # meters - accounts for control error
+    vehicle_lateral_expansion: float = 2.0  # meters - accounts for lane changes
+    pedestrian_radius_expansion: float = 1.0  # meters - accounts for unpredictability
 
 
 @dataclass
@@ -43,12 +44,19 @@ class ConstraintConfig:
         soft_penalty_weight: Weight for safety penalty in soft mode
         collision_threshold: Distance threshold for collision detection (meters)
         use_probabilistic: Whether to use probabilistic collision checking
+        use_virtual_negatives: Whether to use virtual negative samples for hard constraint mode
+        virtual_negative_reward: Reward value for virtual negative samples (should be negative)
+        max_virtual_negatives: Maximum number of virtual negative samples per timestep
     """
 
-    mode: Literal["hard", "soft"] = "soft"
-    soft_penalty_weight: float = 100.0
-    collision_threshold: float = 0.1
+    mode: Literal["hard", "soft"] = "hard"  # Default to hard for safety
+    soft_penalty_weight: float = 1e5
+    collision_threshold: float = 2.0  # Increased from 0.1m for better safety margin
     use_probabilistic: bool = False
+    # Virtual negative sample configuration (for hard constraint mode convergence)
+    use_virtual_negatives: bool = True
+    virtual_negative_reward: float = -100.0
+    max_virtual_negatives: int = 3
 
 
 @dataclass
@@ -92,15 +100,15 @@ class TrainingConfig:
     """
 
     gamma: float = 0.99
-    learning_rate: float = 3e-4
+    learning_rate: float = 1e-4  # 降低学习率，防止在少量数据上震荡
     batch_size: int = 64
     buffer_capacity: int = 50000
-    min_buffer_size: int = 1000
-    target_update_freq: int = 100
-    train_freq: int = 1
+    min_buffer_size: int = 100
+    target_update_freq: int = 50  # 每50个episode更新target网络
+    train_freq: int = 10  # 每10个episode训练一次，让数据积累
     epsilon_start: float = 1.0
     epsilon_end: float = 0.05
-    epsilon_decay_steps: int = 10000
+    epsilon_decay_steps: int = 500
     double_dqn: bool = True
     grad_clip_norm: float = 10.0
 
@@ -118,12 +126,14 @@ class LatticePlannerConfig:
 
     Note:
         num_trajectories is dynamically computed from lateral_offsets × target_speeds
+        plus optional extra_low_speed (single straight trajectory).
     """
 
-    horizon: int = 10
-    dt: float = 0.1
-    lateral_offsets: List[float] = field(default_factory=lambda: [-3.0, -2.0, 0.0, 2.0, 3.0])
-    target_speeds: List[float] = field(default_factory=lambda: [4.0])
+    horizon: int | None = None  # None = read from global config
+    dt: float | None = None  # None = read from global config
+    lateral_offsets: List[float] | None = None  # None = read from global config
+    target_speeds: List[float] | None = None  # None = read from global config
+    extra_low_speed: float | None = None  # None = read from global config
     include_emergency_brake: bool = False
 
     @property
@@ -131,9 +141,27 @@ class LatticePlannerConfig:
         """Dynamically compute number of trajectories.
 
         Returns:
-            len(lateral_offsets) × len(target_speeds)
+            len(lateral_offsets) × len(target_speeds) (+1 if extra_low_speed enabled)
         """
-        return len(self.lateral_offsets) * len(self.target_speeds)
+        base = len(self.lateral_offsets) * len(self.target_speeds)
+        return base + (1 if self.extra_low_speed is not None else 0)
+
+    def __post_init__(self):
+        """Load all parameters from global config if not explicitly set."""
+        from c2o_drive.config.global_config import get_global_config
+        gc = get_global_config()
+
+        # Load all lattice parameters from global config
+        if self.horizon is None:
+            self.horizon = gc.time.default_horizon
+        if self.dt is None:
+            self.dt = gc.time.dt
+        if self.lateral_offsets is None:
+            self.lateral_offsets = gc.lattice.lateral_offsets
+        if self.target_speeds is None:
+            self.target_speeds = gc.lattice.speed_variations
+        if self.extra_low_speed is None:
+            self.extra_low_speed = gc.lattice.extra_low_speed
 
 
 @dataclass
@@ -233,6 +261,7 @@ class RCRLPlannerConfig(PlannerConfig):
             lattice=LatticePlannerConfig(
                 lateral_offsets=gc.lattice.lateral_offsets,
                 target_speeds=gc.lattice.speed_variations,
+                extra_low_speed=gc.lattice.extra_low_speed,
                 horizon=gc.lattice.horizon,
                 dt=gc.lattice.dt,
             ),
@@ -245,6 +274,8 @@ class RCRLPlannerConfig(PlannerConfig):
             Total number of discrete actions
         """
         n_lattice = len(self.lattice.lateral_offsets) * len(self.lattice.target_speeds)
+        if self.lattice.extra_low_speed is not None:
+            n_lattice += 1
         if self.lattice.include_emergency_brake:
             return n_lattice + 1
         return n_lattice

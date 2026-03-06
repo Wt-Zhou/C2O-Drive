@@ -41,7 +41,7 @@ class PPOConfig(PlannerConfig):
     hidden_dims: Tuple[int, ...] = (256, 256)
 
     # ========== PPO Hyperparameters ==========
-    horizon: int = 10  # Planning horizon (synchronized with lattice)
+    horizon: int = 30  # Planning horizon (synchronized with lattice)
     learning_rate: float = 3e-4
     gamma: float = 0.99
     gae_lambda: float = 0.95
@@ -52,7 +52,7 @@ class PPOConfig(PlannerConfig):
 
     # Loss function weights
     value_loss_coef: float = 0.5
-    entropy_coef: float = 0.01
+    entropy_coef: float = 0.005 #0.01
 
     # Training parameters
     n_epochs: int = 10  # PPO update epochs
@@ -69,9 +69,9 @@ class PPOConfig(PlannerConfig):
         """Dynamically compute action dimension from lattice config.
 
         Returns:
-            Number of discrete actions = len(lateral_offsets) * len(speed_variations)
+            Number of discrete actions = lattice.num_trajectories
         """
-        return len(self.lattice.lateral_offsets) * len(self.lattice.speed_variations)
+        return self.lattice.num_trajectories
 
     def __post_init__(self):
         """Synchronize horizon to lattice config (same as C2OSR pattern)."""
@@ -94,6 +94,7 @@ class PPOConfig(PlannerConfig):
             lattice=LatticePlannerConfig(
                 lateral_offsets=gc.lattice.lateral_offsets,
                 speed_variations=gc.lattice.speed_variations,
+                extra_low_speed=gc.lattice.extra_low_speed,
                 dt=gc.lattice.dt,
                 horizon=gc.lattice.horizon,
             ),

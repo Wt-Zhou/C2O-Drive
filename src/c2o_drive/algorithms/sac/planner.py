@@ -136,6 +136,7 @@ class SACPlanner(EpisodicAlgorithmPlanner[WorldState, EgoControl]):
             lateral_offsets=config.lattice.lateral_offsets,
             speed_variations=config.lattice.speed_variations,
             num_trajectories=max(config.lattice.num_trajectories, config.action_dim),
+            extra_low_speed=config.lattice.extra_low_speed,
         )
 
         # Build action space mapping
@@ -210,6 +211,8 @@ class SACPlanner(EpisodicAlgorithmPlanner[WorldState, EgoControl]):
         for lateral in self.config.lattice.lateral_offsets:
             for speed in self.config.lattice.speed_variations:
                 self.action_mapping.append((lateral, speed))
+        if self.config.lattice.extra_low_speed is not None:
+            self.action_mapping.append((0.0, self.config.lattice.extra_low_speed))
 
         assert len(self.action_mapping) == self.config.action_dim, (
             f"Action mapping size {len(self.action_mapping)} != config.action_dim {self.config.action_dim}"

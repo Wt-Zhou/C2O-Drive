@@ -96,6 +96,7 @@ class C2OSRPlanner(EpisodicAlgorithmPlanner[WorldState, EgoControl]):
             lateral_offsets=config.lattice.lateral_offsets,
             speed_variations=config.lattice.speed_variations,
             num_trajectories=config.lattice.num_trajectories,
+            extra_low_speed=config.lattice.extra_low_speed,
         )
 
         # Initialize Q-value calculator
@@ -244,35 +245,57 @@ class C2OSRPlanner(EpisodicAlgorithmPlanner[WorldState, EgoControl]):
                 best_q_value = float('-inf')
 
                 for trajectory in candidate_trajectories:
-                    # Calculate Q-value for this trajectory
-                    try:
-                        q_values_list, _ = self.q_value_calculator.compute_q_value(
-                            current_world_state=observation,
-                            ego_action_trajectory=trajectory.waypoints,
-                            trajectory_buffer=self.trajectory_buffer,
-                            grid=self.grid_mapper,
-                            bank=self.dirichlet_bank,
-                            reference_path=self.current_reference_path,
-                        )
+                    # 识别兜底轨迹：横向偏移为0且速度等于 extra_low_speed
+                    is_fallback = (
+                        self.config.lattice.extra_low_speed is not None
+                        and abs(trajectory.lateral_offset) < 1e-6
+                        and abs(trajectory.target_speed - self.config.lattice.extra_low_speed) < 1e-6
+                    )
 
-                        # Select Q-value based on percentile (default is 0.0 = minimum)
-                        if len(q_values_list) > 0:
-                            percentile = self.config.q_value.selection_percentile
-                            if percentile == 0.0:
-                                q_value = float(np.min(q_values_list))
-                            elif percentile == 1.0:
-                                q_value = float(np.max(q_values_list))
+                    # 调试：打印轨迹信息
+                    if self.episode_step_count < 5:  # 只在前5步打印
+                        print(f"  [Traj {trajectory.trajectory_id}] lateral={trajectory.lateral_offset:.3f}, "
+                              f"speed={trajectory.target_speed:.3f}, "
+                              f"extra_low={self.config.lattice.extra_low_speed}, "
+                              f"is_fallback={is_fallback}")
+
+                    # 兜底轨迹固定奖励为 0（不考虑碰撞和速度惩罚）
+                    if is_fallback:
+                        q_value = 0.0
+                        if self.episode_step_count < 5:
+                            print(f"  → 兜底轨迹！固定 Q=0.0")
+                    else:
+                        # Calculate Q-value for this trajectory
+                        try:
+                            q_values_list, _ = self.q_value_calculator.compute_q_value(
+                                current_world_state=observation,
+                                ego_action_trajectory=trajectory.waypoints,
+                                trajectory_buffer=self.trajectory_buffer,
+                                grid=self.grid_mapper,
+                                bank=self.dirichlet_bank,
+                                reference_path=self.current_reference_path,
+                            )
+
+                            # Select Q-value based on percentile (default is 0.0 = minimum)
+                            if len(q_values_list) > 0:
+                                percentile = self.config.q_value.selection_percentile
+                                if percentile == 0.0:
+                                    q_value = float(np.min(q_values_list))
+                                elif percentile == 1.0:
+                                    q_value = float(np.max(q_values_list))
+                                else:
+                                    q_value = float(np.percentile(q_values_list, percentile * 100))
                             else:
-                                q_value = float(np.percentile(q_values_list, percentile * 100))
-                        else:
-                            q_value = float('-inf')
+                                q_value = float('-inf')
+                        except Exception as e:
+                            # If Q-value calculation fails, skip this trajectory
+                            continue
 
-                        if q_value > best_q_value:
-                            best_q_value = q_value
-                            best_trajectory = trajectory
-                    except Exception as e:
-                        # If Q-value calculation fails, skip this trajectory
-                        continue
+                    if q_value > best_q_value:
+                        best_q_value = q_value
+                        best_trajectory = trajectory
+                        if self.episode_step_count < 5:
+                            print(f"    → 当前最佳: Traj {trajectory.trajectory_id}, Q={q_value:.3f}")
 
                 # If valid trajectory found, convert to control
                 if best_trajectory is not None:

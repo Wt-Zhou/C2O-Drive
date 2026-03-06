@@ -54,26 +54,40 @@ class LatticePlannerConfig:
 
     Note:
         num_trajectories is dynamically computed from len(lateral_offsets) × len(speed_variations)
+        plus optional extra_low_speed (single straight trajectory).
     """
-    lateral_offsets: List[float] = field(default_factory=lambda: [-3.0, -2.0, 0.0, 2.0, 3.0])
-    speed_variations: List[float] = field(default_factory=lambda: [4.0])
-    horizon: Optional[int] = None  # Read from global config if not specified
-    dt: float = 1.0
+    lateral_offsets: Optional[List[float]] = None  # None = read from global config
+    speed_variations: Optional[List[float]] = None  # None = read from global config
+    extra_low_speed: Optional[float] = None  # None = read from global config
+    horizon: Optional[int] = None  # None = read from global config
+    dt: Optional[float] = None  # None = read from global config
 
     @property
     def num_trajectories(self) -> int:
         """Dynamically compute number of trajectories.
 
         Returns:
-            len(lateral_offsets) × len(speed_variations)
+            len(lateral_offsets) × len(speed_variations) (+1 if extra_low_speed enabled)
         """
-        return len(self.lateral_offsets) * len(self.speed_variations)
+        base = len(self.lateral_offsets) * len(self.speed_variations)
+        return base + (1 if self.extra_low_speed is not None else 0)
 
     def __post_init__(self):
-        """Load horizon from global config if not explicitly set."""
+        """Load all parameters from global config if not explicitly set."""
+        from c2o_drive.config import get_global_config
+        gc = get_global_config()
+
+        # Load all lattice parameters from global config
+        if self.lateral_offsets is None:
+            self.lateral_offsets = gc.lattice.lateral_offsets
+        if self.speed_variations is None:
+            self.speed_variations = gc.lattice.speed_variations
+        if self.extra_low_speed is None:
+            self.extra_low_speed = gc.lattice.extra_low_speed
         if self.horizon is None:
-            from c2o_drive.config import get_global_config
-            self.horizon = get_global_config().time.default_horizon
+            self.horizon = gc.time.default_horizon
+        if self.dt is None:
+            self.dt = gc.time.dt
 
 
 @dataclass
@@ -227,7 +241,7 @@ class C2OSRPlannerConfig(PlannerConfig):
                 lattice=LatticePlannerConfig(
                     lateral_offsets=gc.lattice.lateral_offsets,
                     speed_variations=gc.lattice.speed_variations,
-                    num_trajectories=gc.lattice.num_trajectories,
+                    extra_low_speed=gc.lattice.extra_low_speed,
                     # 不传horizon，由__post_init__自动同步
                     dt=gc.time.dt,
                 ),

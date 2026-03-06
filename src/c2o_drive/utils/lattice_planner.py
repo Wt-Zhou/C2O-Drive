@@ -64,8 +64,13 @@ class QuinticPolynomial:
 class LatticePlanner:
     """Apollo风格的Lattice规划器"""
 
-    def __init__(self, lateral_offsets: List[float], speed_variations: List[float],
-                 num_trajectories: int = 10):
+    def __init__(
+        self,
+        lateral_offsets: List[float],
+        speed_variations: List[float],
+        num_trajectories: int = 10,
+        extra_low_speed: Optional[float] = None,
+    ):
         """
         Args:
             lateral_offsets: 终点横向偏移量列表（米）
@@ -75,6 +80,7 @@ class LatticePlanner:
         self.lateral_offsets = lateral_offsets
         self.speed_variations = speed_variations
         self.num_trajectories = num_trajectories
+        self.extra_low_speed = extra_low_speed
 
     def generate_trajectories(self,
                             reference_path: List[Tuple[float, float]],
@@ -132,6 +138,24 @@ class LatticePlanner:
 
             if trajectory_id >= self.num_trajectories:
                 break
+
+        # 可选：追加一条超低速直行轨迹（lateral=0）
+        if (
+            self.extra_low_speed is not None
+            and trajectory_id < self.num_trajectories
+        ):
+            trajectory = self._generate_frenet_trajectory(
+                start_x, start_y, heading,
+                0.0, self.extra_low_speed,
+                horizon, dt
+            )
+            trajectories.append(LatticeTrajectory(
+                waypoints=trajectory,
+                lateral_offset=0.0,
+                target_speed=self.extra_low_speed,
+                trajectory_id=trajectory_id
+            ))
+            trajectory_id += 1
 
         return trajectories
 
@@ -204,5 +228,6 @@ class LatticePlanner:
         return cls(
             lateral_offsets=config.lattice.lateral_offsets,
             speed_variations=config.lattice.speed_variations,
-            num_trajectories=config.lattice.num_trajectories
+            num_trajectories=config.lattice.num_trajectories,
+            extra_low_speed=getattr(config.lattice, "extra_low_speed", None),
         )

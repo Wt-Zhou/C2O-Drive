@@ -59,6 +59,7 @@ class PPOPlanner(EpisodicAlgorithmPlanner[WorldState, EgoControl]):
             lateral_offsets=config.lattice.lateral_offsets,
             speed_variations=config.lattice.speed_variations,
             num_trajectories=num_trajectories,
+            extra_low_speed=config.lattice.extra_low_speed,
         )
 
         # Build action space mapping (dynamically generated)
@@ -106,6 +107,8 @@ class PPOPlanner(EpisodicAlgorithmPlanner[WorldState, EgoControl]):
         for lateral in self.config.lattice.lateral_offsets:
             for speed in self.config.lattice.speed_variations:
                 self.action_mapping.append((lateral, speed))
+        if self.config.lattice.extra_low_speed is not None:
+            self.action_mapping.append((0.0, self.config.lattice.extra_low_speed))
 
         # Verify action count matches config
         assert len(self.action_mapping) == self.config.action_dim, (
@@ -155,7 +158,7 @@ class PPOPlanner(EpisodicAlgorithmPlanner[WorldState, EgoControl]):
                 else:
                     action_dist = Categorical(probs=action_probs)
                     action_idx = action_dist.sample().item()
-                    log_prob = action_dist.log_prob(torch.tensor(action_idx))
+                    log_prob = action_dist.log_prob(torch.tensor(action_idx, device=logits.device))
 
             # Generate all candidate trajectories (following C2OSR pattern)
             if reference_path is None:

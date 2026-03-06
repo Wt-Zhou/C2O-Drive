@@ -79,13 +79,13 @@ class SACConfig(PlannerConfig):
         Same pattern as C2OSR and PPO.
 
         Returns:
-            Number of discrete actions = len(lateral_offsets) * len(speed_variations)
+            Number of discrete actions = lattice.num_trajectories
 
         Examples:
             - lateral_offsets=[-3,-2,0,2,3], speed_variations=[4.0] → action_dim=5
             - lateral_offsets=[-3,-2,0,2,3], speed_variations=[4,6,8] → action_dim=15
         """
-        return len(self.lattice.lateral_offsets) * len(self.lattice.speed_variations)
+        return self.lattice.num_trajectories
 
     def __post_init__(self):
         """Validate and set default values."""
@@ -142,6 +142,7 @@ class SACConfig(PlannerConfig):
             lattice=LatticePlannerConfig(
                 lateral_offsets=gc.lattice.lateral_offsets,
                 speed_variations=gc.lattice.speed_variations,
+                extra_low_speed=gc.lattice.extra_low_speed,
                 dt=gc.lattice.dt,
                 horizon=gc.lattice.horizon,
             ),
